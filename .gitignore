@@ -1,0 +1,24 @@
+# Executáveis: o programa baixa as versões oficiais sozinho (e o ffmpeg.exe
+# passa do limite de 100 MB do GitHub).
+*.exe
+*.msix
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Arquivos temporários e de backup
+*.bak
+*.tmp
+*.part
+*.original.py
+
+# Editor / sistema
+.vscode/
+.idea/
+.claude/
+Thumbs.db
+Desktop.ini
