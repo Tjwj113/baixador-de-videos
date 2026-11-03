@@ -117,7 +117,13 @@ QUALIDADES_PROGRESSIVAS = {
     ),
 }
 
-PASTA_SCRIPT = Path(__file__).resolve().parent
+EMPACOTADO = bool(getattr(sys, "frozen", False))
+# No .exe do PyInstaller, __file__ aponta para a pasta temporária de extração;
+# os executáveis "ao lado do programa" ficam na pasta do próprio .exe.
+PASTA_SCRIPT = Path(sys.executable).resolve().parent if EMPACOTADO else Path(__file__).resolve().parent
+# Arquivos embutidos no .exe (ícone) ficam em sys._MEIPASS.
+PASTA_ARQUIVOS_APP = Path(getattr(sys, "_MEIPASS", PASTA_SCRIPT))
+ARQUIVO_ICONE = PASTA_ARQUIVOS_APP / "assets" / "icone.ico"
 USER_AGENT = f"BaixadorYouTube/{APP_VERSION} (+https://github.com/yt-dlp/yt-dlp)"
 
 
@@ -607,6 +613,11 @@ class BaixadorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(f"{APP_TITLE} {APP_VERSION}")
+        if os.name == "nt" and ARQUIVO_ICONE.is_file():
+            try:
+                self.root.iconbitmap(default=str(ARQUIVO_ICONE))
+            except tk.TclError:
+                pass
         # Tamanhos em "pixels de 96 DPI" convertidos pela escala real do Windows
         # (125%, 150%...), sem passar do tamanho da tela.
         self.escala = max(1.0, self.root.winfo_fpixels("1i") / 96)
