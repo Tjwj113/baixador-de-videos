@@ -121,13 +121,17 @@ QUALIDADES_PROGRESSIVAS = {
 # Legendas: rótulo na tela -> códigos pedidos ao yt-dlp. Só códigos exatos (nada
 # de "all" ou "pt.*"): pedir muitos idiomas faz o YouTube responder 429.
 # A legenda manual tem prioridade; a automática/traduzida entra só se faltar.
+# Tradução automática do YouTube aparece como "<destino>-<origem>": "pt-en" é
+# português traduzido do inglês (o caso dos tutoriais em inglês).
 LEGENDAS = {
     "Sem legenda": [],
-    "Português": ["pt-BR", "pt"],
+    "Português": ["pt-BR", "pt", "pt-en"],
     "Inglês": ["en", "en-US"],
-    "Português + Inglês": ["pt-BR", "pt", "en", "en-US"],
+    "Português + Inglês": ["pt-BR", "pt", "pt-en", "en", "en-US"],
 }
 LEGENDA_PADRAO = "Sem legenda"
+# Códigos de tradução automática (o YouTube limita esses pedidos com mais força).
+TRADUCOES_AUTOMATICAS = {"pt-en"}
 NOMES_IDIOMAS = {"pt": "Português", "en": "Inglês", "es": "Espanhol"}
 
 
@@ -3065,6 +3069,7 @@ class BaixadorApp:
         estrategia_usada = "normal"
         cookies_falharam = False
         legenda_falhou = False
+        traducao_falhou = False
         # A legenda escolhida vale para todas as rotas; se ela própria falhar,
         # a lista é esvaziada e o vídeo é baixado sem legenda.
         legenda = {"idiomas": list(LEGENDAS.get(legenda_nome, []))}
@@ -3128,17 +3133,47 @@ class BaixadorApp:
                 if codigo == 0:
                     estrategia_usada = "sem cookies (cookies do navegador indisponíveis)"
 
-            # 0b) Se só a legenda falhou (ex.: 429 no arquivo de legenda), baixa o
-            # vídeo sem ela em vez de desistir.
-            if (
-                codigo != 0
-                and legenda["idiomas"]
-                and self._texto_tem_erro_legenda(texto_final)
-                and not self.cancelar_solicitado.is_set()
-            ):
+            # 0b) Se a legenda falhou (o YouTube limita com 429 sobretudo a TRADUÇÃO
+            # automática), tenta em etapas antes de desistir dela:
+            #   1. espera e repete com os mesmos idiomas;
+            #   2. troca a tradução pela legenda original em inglês;
+            #   3. baixa o vídeo sem legenda.
+            # A legenda é pedida antes do vídeo, então cada etapa custa pouco.
+            def legenda_falhou_agora() -> bool:
+                return (
+                    codigo != 0
+                    and bool(legenda["idiomas"])
+                    and self._texto_tem_erro_legenda(texto_final)
+                    and not self.cancelar_solicitado.is_set()
+                )
+
+            if legenda_falhou_agora():
+                self._log_sistema("• A legenda foi recusada pelo YouTube (limite de pedidos); tentando de novo em 15 s.\n")
+                self._ui_set(self.status_detalhe, "O YouTube limitou o pedido da legenda; tentando de novo em instantes.")
+                if not self.cancelar_solicitado.wait(15):
+                    self._legendas_baixadas = []
+                    codigo, texto_final = executar(
+                        "legenda: nova tentativa",
+                        montar(url, formato, pasta, sobrescrever, usar_cookies, navegador_cookies, forcar_ipv4=False),
+                    )
+
+            if legenda_falhou_agora():
+                originais = self._idiomas_sem_traducao(legenda["idiomas"])
+                if originais and originais != legenda["idiomas"]:
+                    self._log_sistema("• Tradução automática indisponível agora; usando a legenda original do vídeo.\n")
+                    legenda["idiomas"] = originais
+                    traducao_falhou = True
+                    self._legendas_baixadas = []
+                    codigo, texto_final = executar(
+                        "legenda original (sem tradução)",
+                        montar(url, formato, pasta, sobrescrever, usar_cookies, navegador_cookies, forcar_ipv4=False),
+                    )
+
+            if legenda_falhou_agora():
                 self._log_sistema("• Não foi possível baixar a legenda; baixando o vídeo sem ela.\n")
                 legenda["idiomas"] = []
                 legenda_falhou = True
+                self._legendas_baixadas = []
                 codigo, texto_final = executar(
                     "download sem legenda",
                     montar(url, formato, pasta, sobrescrever, usar_cookies, navegador_cookies, forcar_ipv4=False),
@@ -3366,7 +3401,7 @@ class BaixadorApp:
                         )
                     else:
                         diag = f"Download concluído sem erros. Estratégia: {estrategia_usada}."
-                    aviso_legenda = self._resumo_legenda(legenda_nome, legenda_falhou)
+                    aviso_legenda = self._resumo_legenda(legenda_nome, legenda_falhou, traducao_falhou)
                     if aviso_legenda:
                         diag += " " + aviso_legenda
                         self._log_sistema(f"• {aviso_legenda}\n")
@@ -3389,10 +3424,25 @@ class BaixadorApp:
             self.processo_download = None
             self._after_ui(self._encerrar_tarefa)
 
-    def _resumo_legenda(self, legenda_nome: str, legenda_falhou: bool) -> str:
+    @staticmethod
+    def _idiomas_sem_traducao(idiomas: list[str]) -> list[str]:
+        """Tira as traduções automáticas (ex.: 'pt-en') e garante a legenda original em inglês."""
+        originais = [c for c in idiomas if c not in TRADUCOES_AUTOMATICAS]
+        if len(originais) != len(idiomas) and "en" not in originais:
+            originais.append("en")
+        return originais
+
+    def _resumo_legenda(self, legenda_nome: str, legenda_falhou: bool, traducao_falhou: bool = False) -> str:
         """Frase do Diagnóstico sobre a legenda depois de um download bem-sucedido."""
         if not LEGENDAS.get(legenda_nome):
             return ""
+        if traducao_falhou and not legenda_falhou:
+            nomes = sorted({nome_idioma(c) for c in self._legendas_baixadas}) or ["Inglês"]
+            return (
+                f"O YouTube recusou a tradução automática agora (limite de pedidos), então embuti a legenda original: "
+                f"{', '.join(nomes)}. Para tentar a versão traduzida, use 'Baixar novamente' mais tarde. "
+                "No VLC: menu Legenda → Faixa de legenda, ou tecla V."
+            )
         if legenda_falhou:
             return (
                 "A legenda não pôde ser baixada agora (o YouTube pode estar limitando as requisições), "
@@ -3852,7 +3902,7 @@ def self_test() -> int:
     testes.append((
         "comando com legenda",
         "--embed-subs" in cmd_leg and "--write-auto-subs" in cmd_leg
-        and cmd_leg[cmd_leg.index("--sub-langs") + 1] == "pt-BR,pt"
+        and cmd_leg[cmd_leg.index("--sub-langs") + 1] == "pt-BR,pt,pt-en"
         and cmd_leg[cmd_leg.index("--convert-subs") + 1] == "srt"
         and "no-keep-subs" in cmd_leg and cmd_leg[-1].startswith("https://"),
     ))
@@ -3874,6 +3924,12 @@ def self_test() -> int:
             "[info] Writing video subtitles to: x.pt.ttml\nERROR: HTTP Error 403: Forbidden"),
     ))
     testes.append(("nome do idioma", nome_idioma("pt-BR") == "Português" and nome_idioma("en-orig") == "Inglês"))
+    testes.append((
+        "troca tradução por original",
+        BaixadorApp._idiomas_sem_traducao(LEGENDAS["Português"]) == ["pt-BR", "pt", "en"]
+        and BaixadorApp._idiomas_sem_traducao(LEGENDAS["Português + Inglês"]) == ["pt-BR", "pt", "en", "en-US"]
+        and BaixadorApp._idiomas_sem_traducao(LEGENDAS["Inglês"]) == ["en", "en-US"],
+    ))
     falhas = [nome for nome, ok in testes if not ok]
     for nome, ok in testes:
         print(f"{'OK' if ok else 'FALHA'} - {nome}")
