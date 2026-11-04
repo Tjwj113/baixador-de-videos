@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""
-Baixador de Vídeos do YouTube - v4.8
+Baixador de Vídeos do YouTube - v4.9
 ====================================
 Interface simples para Windows usando yt-dlp, Deno e FFmpeg.
 
@@ -16,6 +16,7 @@ Principais recursos:
 - Modo opcional de cookies do navegador para bloqueios de login.
 - Canal yt-dlp Estável/Nightly, Nightly temporário e matriz automática de recuperação para HTTP 403.
 - Saída final sempre em MP4, com conversão pelo FFmpeg quando necessária.
+- Legendas (manual, automática ou traduzida) embutidas no MP4, em português e/ou inglês.
 - Diagnóstico verbose automático quando todas as rotas sem PO Token falham.
 - Suporte opcional a PO Token via bgutil em modo script com o Deno já instalado.
 - Teste real de carregamento/saúde do PO Token Provider pelo yt-dlp.
@@ -57,7 +58,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
 APP_TITLE = "Baixador de Vídeos do YouTube"
-APP_VERSION = "4.8"
+APP_VERSION = "4.9"
 DENO_MIN = (2, 3, 0)
 NODE_MIN = (22, 0, 0)
 LOG_MAX_BYTES = 2 * 1024 * 1024
@@ -116,6 +117,23 @@ QUALIDADES_PROGRESSIVAS = {
         "b[height<=1080][vcodec!=none][acodec!=none]"
     ),
 }
+
+# Legendas: rótulo na tela -> códigos pedidos ao yt-dlp. Só códigos exatos (nada
+# de "all" ou "pt.*"): pedir muitos idiomas faz o YouTube responder 429.
+# A legenda manual tem prioridade; a automática/traduzida entra só se faltar.
+LEGENDAS = {
+    "Sem legenda": [],
+    "Português": ["pt-BR", "pt"],
+    "Inglês": ["en", "en-US"],
+    "Português + Inglês": ["pt-BR", "pt", "en", "en-US"],
+}
+LEGENDA_PADRAO = "Sem legenda"
+NOMES_IDIOMAS = {"pt": "Português", "en": "Inglês", "es": "Espanhol"}
+
+
+def nome_idioma(codigo: str) -> str:
+    """'pt-BR' -> 'Português'; 'en-orig' -> 'Inglês'; desconhecido volta como veio."""
+    return NOMES_IDIOMAS.get((codigo or "").split("-")[0].lower(), codigo)
 
 EMPACOTADO = bool(getattr(sys, "frozen", False))
 # No .exe do PyInstaller, __file__ aponta para a pasta temporária de extração;
@@ -626,7 +644,7 @@ class BaixadorApp:
         altura = min(self._px(760), tela_a - 90)
         self.root.geometry(f"{largura}x{altura}")
         # Altura mínima: a tela Baixar inteira (até o Diagnóstico) precisa caber.
-        self.root.minsize(min(self._px(860), largura), min(self._px(730), altura))
+        self.root.minsize(min(self._px(860), largura), min(self._px(750), altura))
 
         self._lock_tarefa = threading.Lock()
         self._lock_log = threading.Lock()
@@ -673,6 +691,13 @@ class BaixadorApp:
         self.canal_ytdlp = tk.StringVar(value=canal_config)
         self.usar_fallback_hls = tk.BooleanVar(value=bool(config.get("usar_fallback_hls", True)))
         self.usar_fallback_pot = tk.BooleanVar(value=bool(config.get("usar_fallback_pot", True)))
+        legenda_config = str(config.get("legenda") or LEGENDA_PADRAO)
+        if legenda_config not in LEGENDAS:
+            legenda_config = LEGENDA_PADRAO
+        self.legenda = tk.StringVar(value=legenda_config)
+        self.salvar_srt = tk.BooleanVar(value=bool(config.get("salvar_srt", False)))
+        self._legendas_baixadas: list[str] = []
+        self._legenda_indisponivel = False
 
         self.status_resumo = tk.StringVar(value="Iniciando...")
         self.status_detalhe = tk.StringVar(value="Verificando os recursos do programa.")
@@ -704,6 +729,8 @@ class BaixadorApp:
         self.canal_ytdlp.trace_add("write", self._canal_ytdlp_alterado)
         self.usar_fallback_hls.trace_add("write", lambda *_: self._salvar_config())
         self.usar_fallback_pot.trace_add("write", lambda *_: self._salvar_config())
+        self.legenda.trace_add("write", lambda *_: self._salvar_config())
+        self.salvar_srt.trace_add("write", lambda *_: self._salvar_config())
         self.root.protocol("WM_DELETE_WINDOW", self._fechar)
 
         self._log_sistema(f"\n{'=' * 72}\nInício do programa - versão {APP_VERSION}\n")
@@ -733,7 +760,9 @@ class BaixadorApp:
                 "canal_ytdlp": self.canal_ytdlp.get(),
                 "usar_fallback_hls": bool(self.usar_fallback_hls.get()),
                 "usar_fallback_pot": bool(self.usar_fallback_pot.get()),
-                "versao_config": 6,
+                "legenda": self.legenda.get(),
+                "salvar_srt": bool(self.salvar_srt.get()),
+                "versao_config": 7,
             }
             temporario = ARQUIVO_CONFIG.with_suffix(".tmp")
             with open(temporario, "w", encoding="utf-8") as arquivo:
@@ -1060,16 +1089,23 @@ class BaixadorApp:
                 variable=self.qualidade, style="Seg.Toolbutton", takefocus=True,
             ).pack(side="left")
 
-        bloco_p = ttk.Frame(opcoes, style="Card.TFrame")
-        bloco_p.pack(side="left", fill="x", expand=True, padx=(28, 0), anchor="n")
-        ttk.Label(bloco_p, text="SALVAR EM", style="Eyebrow.TLabel").pack(anchor="w")
-        linha_pasta = ttk.Frame(bloco_p, style="Card.TFrame")
-        linha_pasta.pack(fill="x", pady=(5, 0))
+        bloco_l = ttk.Frame(opcoes, style="Card.TFrame")
+        bloco_l.pack(side="left", anchor="n", padx=(28, 0))
+        ttk.Label(bloco_l, text="LEGENDA", style="Eyebrow.TLabel").pack(anchor="w")
+        self.combo_legenda = ttk.Combobox(
+            bloco_l, textvariable=self.legenda, values=list(LEGENDAS), state="readonly", width=22,
+        )
+        self.combo_legenda.pack(anchor="w", pady=(5, 0))
+
+        # "Salvar em" numa linha própria: o caminho da pasta precisa da largura toda.
+        linha_pasta = ttk.Frame(card, style="Card.TFrame")
+        linha_pasta.pack(fill="x", pady=(12, 0))
+        ttk.Label(linha_pasta, text="SALVAR EM", style="Eyebrow.TLabel").pack(side="left", padx=(0, 10))
         ttk.Button(linha_pasta, text="Escolher pasta", command=self._escolher_pasta).pack(side="right", padx=(8, 0))
         caixa_pasta = ttk.Frame(linha_pasta, style="Card.TFrame")
         caixa_pasta.pack(side="left", fill="x", expand=True)
         rotulo_pasta = ttk.Label(caixa_pasta, textvariable=self.pasta_destino, style="Mono.TLabel")
-        rotulo_pasta.pack(fill="x", pady=(6, 0))
+        rotulo_pasta.pack(fill="x", pady=(2, 0))
         self._texto_fluido(rotulo_pasta)
         self._status_pasta_var = self.pasta_destino
 
@@ -1205,6 +1241,31 @@ class BaixadorApp:
                              self._baixar_ou_atualizar_deno, "Atualizar Deno")
         self._cartao_recurso("ffmpeg", "FFmpeg", "Junta vídeo e áudio e gera o MP4 final.",
                              self._baixar_ou_atualizar_ffmpeg, "Atualizar FFmpeg")
+
+        # Legendas
+        ttk.Label(conteudo, text="Legendas", style="H2.TLabel").pack(anchor="w", pady=(18, 8))
+        cartao_leg = self._cartao(conteudo, padding=14, pady=(0, 10))
+        linha_leg = ttk.Frame(cartao_leg, style="Card.TFrame")
+        linha_leg.pack(fill="x")
+        ttk.Label(linha_leg, text="Idioma padrão", style="Section.TLabel").pack(side="left")
+        ttk.Combobox(
+            linha_leg, textvariable=self.legenda, values=list(LEGENDAS), state="readonly", width=20,
+        ).pack(side="right")
+        ttk.Checkbutton(
+            cartao_leg, text="Também salvar a legenda como arquivo .srt ao lado do vídeo",
+            variable=self.salvar_srt, style="Card.TCheckbutton",
+        ).pack(anchor="w", pady=(10, 0))
+        txt = ttk.Label(
+            cartao_leg,
+            text=(
+                "A legenda fica embutida no MP4: no VLC, ligue em Legenda → Faixa de legenda ou com a tecla V. "
+                "O programa usa a legenda feita pelo criador do vídeo; se não houver, usa a automática do YouTube "
+                "ou a tradução automática (por exemplo, inglês traduzido para português)."
+            ),
+            style="CardMuted.TLabel",
+        )
+        txt.pack(anchor="w", fill="x", pady=(6, 0))
+        self._texto_fluido(txt)
 
         ttk.Label(conteudo, text="Compatibilidade", style="H2.TLabel").pack(anchor="w", pady=(18, 8))
 
@@ -2694,6 +2755,8 @@ class BaixadorApp:
             f"Formato final: MP4 (fixo)\n"
             f"Canal yt-dlp configurado: {canal_ytdlp}\n"
         )
+        legenda_nome = self.legenda.get() if self.legenda.get() in LEGENDAS else LEGENDA_PADRAO
+        self._log_sistema(f"Legenda: {legenda_nome}\n")
         usar_cookies = bool(self.usar_cookies_browser.get())
         navegador_cookies = self.navegador_cookies.get().strip().lower()
         threading.Thread(
@@ -2710,6 +2773,10 @@ class BaixadorApp:
                 usar_fallback_pot,
                 canal_ytdlp,
             ),
+            kwargs={
+                "legenda_nome": legenda_nome,
+                "manter_srt": bool(self.salvar_srt.get()),
+            },
             daemon=True,
         ).start()
 
@@ -2737,6 +2804,8 @@ class BaixadorApp:
         preferir_hls: bool = False,
         ytdlp_path: str | None = None,
         extractor_args_adicionais: list[str] | None = None,
+        idiomas_legenda: list[str] | None = None,
+        manter_srt: bool = False,
     ) -> list[str]:
         runtime_arg = f"{self.runtime_js_nome}:{self.runtime_js_caminho}"
         executavel_ytdlp = ytdlp_path or self.ytdlp.caminho
@@ -2779,8 +2848,38 @@ class BaixadorApp:
             comando.append("--force-ipv4")
         if usar_cookies and navegador_cookies in NAVEGADORES_COOKIES:
             comando += ["--cookies-from-browser", navegador_cookies]
+        comando += self._args_legenda(idiomas_legenda, manter_srt)
         comando.append(url)
         return comando
+
+    @staticmethod
+    def _args_legenda(idiomas: list[str] | None, manter_srt: bool = False) -> list[str]:
+        """Opções do yt-dlp para baixar e embutir legendas no MP4 (faixa que liga/desliga no VLC)."""
+        if not idiomas:
+            return []
+        args = [
+            "--write-subs",            # legenda feita pelo criador (prioridade)
+            "--write-auto-subs",       # senão, automática ou traduzida pelo YouTube
+            "--sub-langs", ",".join(idiomas),
+            # TTML vira um SRT limpo; o VTT automático do YouTube repete linhas.
+            "--sub-format", "ttml/vtt/best",
+            "--convert-subs", "srt",
+            "--embed-subs",
+        ]
+        if not manter_srt:
+            # Com --write-subs + --embed-subs o yt-dlp mantém o .srt na pasta;
+            # isto faz ele apagar o arquivo depois de embutir.
+            args += ["--compat-options", "no-keep-subs"]
+        return args
+
+    @staticmethod
+    def _texto_tem_erro_legenda(texto: str) -> bool:
+        # Linha a linha: "subtitle" e o erro precisam estar na MESMA linha, para um
+        # 429/403 do vídeo não ser confundido com falha da legenda.
+        for linha in (texto or "").lower().splitlines():
+            if "subtitle" in linha and ("error" in linha or "unable to download" in linha or "429" in linha):
+                return True
+        return False
 
     @staticmethod
     def _texto_tem_403(texto: str) -> bool:
@@ -2956,6 +3055,8 @@ class BaixadorApp:
         usar_fallback_hls: bool,
         usar_fallback_pot: bool,
         canal_ytdlp: str,
+        legenda_nome: str = LEGENDA_PADRAO,
+        manter_srt: bool = False,
     ) -> None:
         if usar_cookies and navegador_cookies in NAVEGADORES_COOKIES:
             self._log_sistema(f"• Compatibilidade de login ativa: cookies do navegador {navegador_cookies}.\n")
@@ -2963,6 +3064,17 @@ class BaixadorApp:
         historico: list[str] = []
         estrategia_usada = "normal"
         cookies_falharam = False
+        legenda_falhou = False
+        # A legenda escolhida vale para todas as rotas; se ela própria falhar,
+        # a lista é esvaziada e o vídeo é baixado sem legenda.
+        legenda = {"idiomas": list(LEGENDAS.get(legenda_nome, []))}
+        self._legendas_baixadas = []
+        self._legenda_indisponivel = False
+
+        def montar(*args, **kwargs) -> list[str]:
+            return self._montar_comando_download(
+                *args, idiomas_legenda=legenda["idiomas"], manter_srt=manter_srt, **kwargs
+            )
         ytdlp_recuperacao = self.ytdlp.caminho or ""
         pot_requerido = False
 
@@ -2978,7 +3090,7 @@ class BaixadorApp:
             return codigo_local, texto_local
 
         try:
-            comando = self._montar_comando_download(
+            comando = montar(
                 url,
                 formato,
                 pasta,
@@ -3003,7 +3115,7 @@ class BaixadorApp:
                 )
                 usar_cookies = False
                 cookies_falharam = True
-                comando_sem_cookies =self._montar_comando_download(
+                comando_sem_cookies = montar(
                     url,
                     formato,
                     pasta,
@@ -3016,7 +3128,25 @@ class BaixadorApp:
                 if codigo == 0:
                     estrategia_usada = "sem cookies (cookies do navegador indisponíveis)"
 
-            iniciou_com_403 =codigo != 0 and self._texto_tem_403(texto_final)
+            # 0b) Se só a legenda falhou (ex.: 429 no arquivo de legenda), baixa o
+            # vídeo sem ela em vez de desistir.
+            if (
+                codigo != 0
+                and legenda["idiomas"]
+                and self._texto_tem_erro_legenda(texto_final)
+                and not self.cancelar_solicitado.is_set()
+            ):
+                self._log_sistema("• Não foi possível baixar a legenda; baixando o vídeo sem ela.\n")
+                legenda["idiomas"] = []
+                legenda_falhou = True
+                codigo, texto_final = executar(
+                    "download sem legenda",
+                    montar(url, formato, pasta, sobrescrever, usar_cookies, navegador_cookies, forcar_ipv4=False),
+                )
+                if codigo == 0:
+                    estrategia_usada = "sem legenda (falha ao baixar a legenda)"
+
+            iniciou_com_403 = codigo != 0 and self._texto_tem_403(texto_final)
 
             # 1) Em 403, prioriza uma Nightly temporária oficial. Ela fica em arquivo
             # separado e NÃO substitui o yt-dlp estável escolhido pelo usuário.
@@ -3027,7 +3157,7 @@ class BaixadorApp:
                     self._log_sistema(f"AVISO: não foi possível preparar Nightly temporária: {erro_nightly}\n")
 
                 if ytdlp_recuperacao and os.path.normcase(ytdlp_recuperacao) != os.path.normcase(self.ytdlp.caminho or ""):
-                    comando_nightly = self._montar_comando_download(
+                    comando_nightly = montar(
                         url,
                         formato,
                         pasta,
@@ -3050,7 +3180,7 @@ class BaixadorApp:
                 and not self.cancelar_solicitado.is_set()
             ):
                 self._log_sistema("• PO Token Provider instalado; priorizando mweb + bgutil.\n")
-                comando_pot = self._montar_comando_download(
+                comando_pot = montar(
                     url,
                     formato,
                     pasta,
@@ -3081,7 +3211,7 @@ class BaixadorApp:
                 and iniciou_com_403
                 and not self.cancelar_solicitado.is_set()
             ):
-                comando_progressivo = self._montar_comando_download(
+                comando_progressivo = montar(
                     url,
                     QUALIDADES_PROGRESSIVAS.get(qualidade_nome, formato),
                     pasta,
@@ -3101,7 +3231,7 @@ class BaixadorApp:
                 and iniciou_com_403
                 and not self.cancelar_solicitado.is_set()
             ):
-                comando_tv = self._montar_comando_download(
+                comando_tv = montar(
                     url,
                     formato,
                     pasta,
@@ -3123,7 +3253,7 @@ class BaixadorApp:
                 and iniciou_com_403
                 and not self.cancelar_solicitado.is_set()
             ):
-                comando_vr = self._montar_comando_download(
+                comando_vr = montar(
                     url,
                     formato,
                     pasta,
@@ -3144,7 +3274,7 @@ class BaixadorApp:
                 and iniciou_com_403
                 and not self.cancelar_solicitado.is_set()
             ):
-                comando_embedded = self._montar_comando_download(
+                comando_embedded = montar(
                     url,
                     formato,
                     pasta,
@@ -3168,7 +3298,7 @@ class BaixadorApp:
                 and not self.cancelar_solicitado.is_set()
             ):
                 formato_hls = QUALIDADES_HLS.get(qualidade_nome, formato)
-                comando_hls = self._montar_comando_download(
+                comando_hls = montar(
                     url,
                     formato_hls,
                     pasta,
@@ -3229,14 +3359,18 @@ class BaixadorApp:
                         detalhe += f" Recuperação automática usada: {estrategia_usada}."
                     self._ui_set(self.status_detalhe, detalhe)
                     if cookies_falharam:
-                        self._ui_set(
-                            self.ultimo_diagnostico,
+                        diag = (
                             f"Download concluído, mas sem cookies: o {navegador_cookies} não deixou o yt-dlp ler a sessão. "
                             "Para vídeos públicos, desligue 'Usar cookies do meu navegador' em Recursos. "
-                            "Se precisar de login, use o Firefox.",
+                            "Se precisar de login, use o Firefox."
                         )
                     else:
-                        self._ui_set(self.ultimo_diagnostico, f"Download concluído sem erros. Estratégia: {estrategia_usada}.")
+                        diag = f"Download concluído sem erros. Estratégia: {estrategia_usada}."
+                    aviso_legenda = self._resumo_legenda(legenda_nome, legenda_falhou)
+                    if aviso_legenda:
+                        diag += " " + aviso_legenda
+                        self._log_sistema(f"• {aviso_legenda}\n")
+                    self._ui_set(self.ultimo_diagnostico, diag)
                     self._log_sistema(f"✓ Download concluído com sucesso. Estratégia: {estrategia_usada}.\n")
                 self._ui_set(self.eta_atual, "Concluído")
             else:
@@ -3254,6 +3388,30 @@ class BaixadorApp:
         finally:
             self.processo_download = None
             self._after_ui(self._encerrar_tarefa)
+
+    def _resumo_legenda(self, legenda_nome: str, legenda_falhou: bool) -> str:
+        """Frase do Diagnóstico sobre a legenda depois de um download bem-sucedido."""
+        if not LEGENDAS.get(legenda_nome):
+            return ""
+        if legenda_falhou:
+            return (
+                "A legenda não pôde ser baixada agora (o YouTube pode estar limitando as requisições), "
+                "então o vídeo foi salvo sem ela. Tente 'Baixar novamente' mais tarde."
+            )
+        nomes: list[str] = []
+        for codigo in self._legendas_baixadas:
+            nome = nome_idioma(codigo)
+            if nome not in nomes:
+                nomes.append(nome)
+        if nomes:
+            return (
+                f"Legenda embutida: {', '.join(nomes)}. "
+                "No VLC: menu Legenda → Faixa de legenda, ou tecla V."
+            )
+        return (
+            f"O YouTube não tem legenda em {legenda_nome.lower()} para este vídeo, nem automática; "
+            "o vídeo foi salvo sem legenda."
+        )
 
     def _rodar_ytdlp_uma_vez(self, comando: list[str]) -> tuple[int, str]:
         ultimas: list[str] = []
@@ -3278,6 +3436,7 @@ class BaixadorApp:
             if any(chave in linha_lower for chave in (
                 "po token", "[pot]", "gvs", "player_client", "only images are available",
                 "requested format is not available", "http error 403", "sign in to confirm",
+                "subtitle",
             )):
                 sinais.append(linha)
                 if len(sinais) > 60:
@@ -3327,6 +3486,20 @@ class BaixadorApp:
             if caminho_final:
                 self._after_ui(lambda caminho_final=caminho_final: self._registrar_arquivo_final(caminho_final))
             return
+
+        legenda = re.search(
+            r"Writing video subtitles to: .*\.([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)\.(?:ttml|vtt|srt|srv\d|json3)\s*$",
+            linha,
+        )
+        if legenda:
+            codigo = legenda.group(1)
+            if codigo not in self._legendas_baixadas:
+                self._legendas_baixadas.append(codigo)
+        elif "there are no subtitles for the requested languages" in linha.lower():
+            self._legenda_indisponivel = True
+        elif "[EmbedSubtitle]" in linha:
+            self._medidor_estado(etapa=2)
+            self._ui_set(self.status_detalhe, "Embutindo a legenda no MP4.")
 
         if "Downloading webpage" in linha:
             self._medidor_estado(etapa=0)
@@ -3670,6 +3843,37 @@ def self_test() -> int:
         and cor_do_estado("ATUALIZAÇÃO DISPONÍVEL") == COR["ambar"],
     ))
     testes.append(("estado curto", estado_curto("OK — build externo preservado") == "OK"))
+
+    # v4.9 — legendas
+    cmd_leg = app_teste._montar_comando_download(
+        "https://www.youtube.com/watch?v=teste", QUALIDADES["HD (720p)"], "C:/Videos",
+        False, False, "firefox", idiomas_legenda=LEGENDAS["Português"],
+    )
+    testes.append((
+        "comando com legenda",
+        "--embed-subs" in cmd_leg and "--write-auto-subs" in cmd_leg
+        and cmd_leg[cmd_leg.index("--sub-langs") + 1] == "pt-BR,pt"
+        and cmd_leg[cmd_leg.index("--convert-subs") + 1] == "srt"
+        and "no-keep-subs" in cmd_leg and cmd_leg[-1].startswith("https://"),
+    ))
+    cmd_leg_srt = app_teste._montar_comando_download(
+        "https://www.youtube.com/watch?v=teste", QUALIDADES["HD (720p)"], "C:/Videos",
+        False, False, "firefox", idiomas_legenda=LEGENDAS["Português + Inglês"], manter_srt=True,
+    )
+    testes.append(("legenda mantendo .srt", "--embed-subs" in cmd_leg_srt and "no-keep-subs" not in cmd_leg_srt))
+    cmd_sem_leg = app_teste._montar_comando_download(
+        "https://www.youtube.com/watch?v=teste", QUALIDADES["HD (720p)"], "C:/Videos",
+        False, False, "firefox", idiomas_legenda=LEGENDAS["Sem legenda"],
+    )
+    testes.append(("sem legenda", not any("sub" in x for x in cmd_sem_leg if x.startswith("--"))))
+    testes.append((
+        "detector erro de legenda",
+        BaixadorApp._texto_tem_erro_legenda(
+            "ERROR: Unable to download video subtitles for 'pt': HTTP Error 429: Too Many Requests")
+        and not BaixadorApp._texto_tem_erro_legenda(
+            "[info] Writing video subtitles to: x.pt.ttml\nERROR: HTTP Error 403: Forbidden"),
+    ))
+    testes.append(("nome do idioma", nome_idioma("pt-BR") == "Português" and nome_idioma("en-orig") == "Inglês"))
     falhas = [nome for nome, ok in testes if not ok]
     for nome, ok in testes:
         print(f"{'OK' if ok else 'FALHA'} - {nome}")

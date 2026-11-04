@@ -13,6 +13,7 @@ Interface gráfica para Windows feita sobre o [yt-dlp](https://github.com/yt-dlp
 ## Recursos
 
 - **Download em 720p ou 1080p**, sempre salvo em MP4 (o FFmpeg converte quando necessário).
+- **Legendas em português e/ou inglês embutidas no MP4.** Usa a legenda do criador do vídeo; se ela não existir, usa a automática ou a tradução automática do YouTube. Ótimo para tutoriais em inglês.
 - **Instalação automática** do yt-dlp, do Deno e do FFmpeg, com verificação SHA-256 de cada arquivo baixado. Cada executável novo é testado antes de substituir o que já funciona.
 - **Progresso por etapa**: Lendo, Baixando, Juntando e Pronto. O medidor fica âmbar quando o programa está numa tentativa de recuperação.
 - **Recuperação automática do HTTP 403**: tenta uma versão Nightly temporária do yt-dlp e outros clientes do YouTube (TV, android_vr, web_embedded e HLS), sem trocar a sua versão estável.
@@ -55,6 +56,12 @@ python baixador_youtube.py
 ```
 
 O script cria um ambiente virtual, roda os autotestes, gera `dist\BaixadorDeVideos.exe` com o PyInstaller e grava o SHA-256 ao lado.
+
+### Legendas no VLC
+
+Em **Baixar**, escolha a legenda: *Sem legenda*, *Português*, *Inglês* ou *Português + Inglês*. A legenda vai dentro do MP4 e começa desligada. No VLC, ligue em **Legenda → Faixa de legenda** ou apertando a tecla **V**, que também alterna entre os idiomas. Para guardar também um arquivo `.srt` ao lado do vídeo, ative a opção em **Recursos → Legendas**.
+
+A tradução automática do YouTube costuma dar para entender bem um tutorial, mas um termo técnico ou outro pode sair estranho.
 
 ### Cookies e login
 
