@@ -2981,7 +2981,10 @@ class BaixadorApp:
             return
         self.app_latest.set(versao or "—")
         nova = bool(versao) and app_versao_mais_nova(versao)
-        if nova and not tem_asset:
+        # Versão nova publicada sem o arquivo deste programa (.exe ou .py): existe,
+        # mas não dá para instalar daqui. Não é "OK", nem oferece o botão.
+        sem_arquivo = nova and not tem_asset
+        if sem_arquivo:
             self._log_sistema(
                 f"AVISO: a release {versao} não traz o arquivo {asset_atualizacao_app()}; atualização ignorada.\n"
             )
@@ -2991,12 +2994,22 @@ class BaixadorApp:
             self._mostrar_versao_nova(versao, notas)
         else:
             self._esconder_versao_nova()
-            self.app_estado.set("OK — atualizado")
+            self.app_estado.set("AVISO — versão sem arquivo" if sem_arquivo else "OK — atualizado")
+            if sem_arquivo:
+                self.app_notas.set(
+                    f"A versão {versao} foi publicada sem o arquivo {asset_atualizacao_app()}. "
+                    "Tente de novo mais tarde ou baixe pela página de releases."
+                )
         self._salvar_config()
 
         if not manual:
             return
         self._encerrar_tarefa()
+        if sem_arquivo:
+            self.recurso_tarefa.set(
+                f"A versão {versao} foi publicada sem o arquivo deste programa. Você continua na {APP_VERSION}."
+            )
+            return
         if not nova:
             self.recurso_tarefa.set(f"Você já usa a versão mais recente ({APP_VERSION}).")
             return
@@ -4355,6 +4368,11 @@ def self_test() -> int:
         and cor_do_estado("ATUALIZAÇÃO DISPONÍVEL") == COR["ambar"],
     ))
     testes.append(("estado curto", estado_curto("OK — build externo preservado") == "OK"))
+    testes.append((
+        "estado versão sem arquivo",
+        estado_curto("AVISO — versão sem arquivo") == "Aviso"
+        and cor_do_estado("AVISO — versão sem arquivo") == COR["ambar"],
+    ))
 
     # v4.9 — legendas
     cmd_leg = app_teste._montar_comando_download(
