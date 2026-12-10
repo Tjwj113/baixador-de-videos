@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""
-Baixador de Vídeos do YouTube - v4.9
+Baixador de Vídeos do YouTube - v5.0
 ====================================
 Interface simples para Windows usando yt-dlp, Deno e FFmpeg.
 
@@ -58,7 +58,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
 APP_TITLE = "Baixador de Vídeos do YouTube"
-APP_VERSION = "4.9"
+APP_VERSION = "5.0"
 DENO_MIN = (2, 3, 0)
 NODE_MIN = (22, 0, 0)
 LOG_MAX_BYTES = 2 * 1024 * 1024
@@ -72,6 +72,11 @@ CANAL_YTDLP_PADRAO = "Estável"
 GITHUB_CACHE_TTL = 300
 POT_PROVIDER_REPO = "Brainicism/bgutil-ytdlp-pot-provider"
 POT_PROVIDER_PLUGIN_ASSET = "bgutil-ytdlp-pot-provider.zip"
+# Atualização do próprio programa (releases deste repositório).
+APP_REPO = "Tjwj113/baixador-de-videos"
+APP_ASSET_EXE = "BaixadorDeVideos.exe"
+APP_ASSET_PY = "baixador_youtube.py"
+APP_VERIFICACAO_INTERVALO = 24 * 3600  # verificação silenciosa: no máximo 1x por dia
 _GITHUB_RELEASE_CACHE: dict[str, tuple[float, dict]] = {}
 _GITHUB_CACHE_LOCK = threading.Lock()
 
@@ -469,6 +474,114 @@ def github_tag_commit(repo: str, tag: str) -> str:
     return sha.lower()
 
 
+# ---------------------------------------------------------------------------
+# Atualização do próprio programa
+# ---------------------------------------------------------------------------
+
+class SemVersaoNova(RuntimeError):
+    """A release publicada não é mais nova que a versão em uso."""
+
+
+def arquivo_programa_atual() -> Path:
+    """O .exe em uso (versão empacotada) ou o próprio .py."""
+    return Path(sys.executable).resolve() if EMPACOTADO else Path(__file__).resolve()
+
+
+def asset_atualizacao_app() -> str:
+    return APP_ASSET_EXE if EMPACOTADO else APP_ASSET_PY
+
+
+def app_versao_mais_nova(latest: str, atual: str = APP_VERSION) -> bool:
+    """True só se `latest` for claramente maior que a versão em uso (4.10 > 4.9)."""
+    return comparar_versoes(atual, latest) == -1
+
+
+def caminho_programa_novo(atual: Path) -> Path:
+    # Mantém a extensão no fim (.exe/.py) para o arquivo poder ser executado no autoteste.
+    return atual.with_name(f"{atual.stem}.novo{atual.suffix}")
+
+
+def caminho_programa_antigo(atual: Path) -> Path:
+    return atual.with_name(f"{atual.name}.old")
+
+
+def comando_programa(caminho: Path, *args: str, isolado: bool = False) -> list[str]:
+    if caminho.suffix.lower() == ".py":
+        return [sys.executable, *(["-I"] if isolado else []), str(caminho), *args]
+    return [str(caminho), *args]
+
+
+def flags_processo_desanexado() -> dict:
+    """O programa reaberto não fica preso ao processo que está fechando."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def ambiente_programa_filho() -> dict[str, str]:
+    """Ambiente para abrir OUTRO .exe do PyInstaller a partir deste.
+
+    Sem isso, o .exe novo herda as variáveis do atual e pode tentar usar a
+    pasta temporária de extração do .exe antigo, que some quando ele fecha.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("_PYI_", "_MEIPASS"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
+def pasta_permite_escrita(pasta: Path) -> bool:
+    try:
+        fd, teste = tempfile.mkstemp(prefix=".baixador_teste_", dir=str(pasta))
+        os.close(fd)
+        os.remove(teste)
+        return True
+    except OSError:
+        return False
+
+
+def trocar_arquivo_programa(novo: Path, atual: Path) -> Path:
+    """Coloca `novo` no lugar de `atual` e devolve o caminho do antigo (.old).
+
+    O Windows não deixa sobrescrever um .exe em execução, mas deixa renomeá-lo.
+    Se a segunda etapa falhar, o arquivo original volta para o lugar.
+    """
+    antigo = caminho_programa_antigo(atual)
+    if antigo.exists():
+        try:
+            antigo.unlink()
+        except OSError:
+            antigo = atual.with_name(f"{atual.name}.{int(time.time())}.old")
+    os.replace(atual, antigo)
+    try:
+        os.replace(novo, atual)
+    except Exception:
+        os.replace(antigo, atual)
+        raise
+    return antigo
+
+
+def limpar_restos_atualizacao(atual: Path, tentativas: int = 10, espera: float = 1.0) -> None:
+    """Apaga o .old (e .novo abandonado) deixados por uma atualização.
+
+    Logo após reiniciar, o processo antigo pode ainda estar saindo e segurar o
+    arquivo; por isso tenta algumas vezes.
+    """
+    try:
+        antigos = [p for p in atual.parent.iterdir() if p.name.startswith(atual.name) and p.name.endswith(".old")]
+    except OSError:
+        antigos = []
+    alvos = [caminho_programa_novo(atual), *antigos]
+    for alvo in alvos:
+        for tentativa in range(tentativas):
+            try:
+                if alvo.exists():
+                    alvo.unlink()
+                break
+            except OSError:
+                if tentativa + 1 < tentativas:
+                    time.sleep(espera)
+
+
 def extrair_zip_seguro(caminho_zip: str | Path, destino: str | Path) -> None:
     destino = Path(destino).resolve()
     with zipfile.ZipFile(caminho_zip, "r") as z:
@@ -657,6 +770,9 @@ class BaixadorApp:
         self.cancelar_solicitado = threading.Event()
         self.cancelar_recursos_solicitado = threading.Event()
         self.fechando = False
+        # Fechar a janela e trocar o .exe nunca acontecem ao mesmo tempo: sem
+        # isso, fechar entre os dois renomeios deixaria a pasta sem o programa.
+        self._lock_troca_programa = threading.Lock()
 
         self.ytdlp = ComponenteInfo("yt-dlp")
         self.deno = ComponenteInfo("Deno")
@@ -700,6 +816,14 @@ class BaixadorApp:
             legenda_config = LEGENDA_PADRAO
         self.legenda = tk.StringVar(value=legenda_config)
         self.salvar_srt = tk.BooleanVar(value=bool(config.get("salvar_srt", False)))
+        # Atualização do programa: data da última consulta e a versão nova já
+        # encontrada (para avisar ao abrir sem consultar o GitHub de novo).
+        try:
+            self._ultima_verificacao_app = float(config.get("ultima_verificacao_app") or 0)
+        except (TypeError, ValueError):
+            self._ultima_verificacao_app = 0.0
+        versao_guardada = str(config.get("app_versao_disponivel") or "")
+        self._app_versao_disponivel = versao_guardada if app_versao_mais_nova(versao_guardada) else ""
         self._legendas_baixadas: list[str] = []
         self._legenda_indisponivel = False
 
@@ -715,6 +839,9 @@ class BaixadorApp:
 
         self.recurso_tarefa = tk.StringVar(value="Nenhuma tarefa em andamento.")
         self.recurso_progresso_texto = tk.StringVar(value="")
+        self.app_estado = tk.StringVar(value="")
+        self.app_latest = tk.StringVar(value="Não verificada")
+        self.app_notas = tk.StringVar(value="")
 
         # Variáveis de tela dos componentes
         self.vars_componentes: dict[str, dict[str, tk.StringVar]] = {}
@@ -739,6 +866,10 @@ class BaixadorApp:
 
         self._log_sistema(f"\n{'=' * 72}\nInício do programa - versão {APP_VERSION}\n")
         self.root.after(150, self._verificar_componentes_assincrono)
+        threading.Thread(target=limpar_restos_atualizacao, args=(arquivo_programa_atual(),), daemon=True).start()
+        if self._app_versao_disponivel:
+            self._mostrar_versao_nova(self._app_versao_disponivel, "")
+        self.root.after(6000, self._verificar_programa_silencioso)
 
     # ------------------------------------------------------------------
     # Configuração persistente
@@ -766,7 +897,9 @@ class BaixadorApp:
                 "usar_fallback_pot": bool(self.usar_fallback_pot.get()),
                 "legenda": self.legenda.get(),
                 "salvar_srt": bool(self.salvar_srt.get()),
-                "versao_config": 7,
+                "ultima_verificacao_app": getattr(self, "_ultima_verificacao_app", 0.0),
+                "app_versao_disponivel": getattr(self, "_app_versao_disponivel", ""),
+                "versao_config": 8,
             }
             temporario = ARQUIVO_CONFIG.with_suffix(".tmp")
             with open(temporario, "w", encoding="utf-8") as arquivo:
@@ -809,7 +942,12 @@ class BaixadorApp:
             if self.processo_recurso and self.processo_recurso.poll() is None:
                 self._cancelar_processo_recurso(silencioso=True)
 
-        self.fechando = True
+        # Se a troca do arquivo estiver acontecendo, espera ela terminar (leva
+        # milissegundos); se ainda não começou, o cancelamento a impede.
+        with self._lock_troca_programa:
+            if self.tarefa_ativa == "instalação do programa":
+                self.cancelar_recursos_solicitado.set()
+            self.fechando = True
         self._salvar_config()
         try:
             self.root.destroy()
@@ -992,6 +1130,12 @@ class BaixadorApp:
                  anchor="w").pack(fill="x", padx=22, pady=(24, 0))
         tk.Label(lateral, text=f"YouTube para MP4 · v{APP_VERSION}", bg=c["grafite"], fg=c["grafite_txt"],
                  font=self.fontes["pequena"], anchor="w").pack(fill="x", padx=22, pady=(0, 26))
+        # Aviso discreto de versão nova: só aparece quando há uma (ver _mostrar_versao_nova).
+        self.aviso_versao_nova = tk.Label(
+            lateral, text="", bg=c["grafite"], fg=c["ambar"], font=self.fontes["pequena"],
+            anchor="w", cursor="hand2",
+        )
+        self.aviso_versao_nova.bind("<Button-1>", lambda _e: self._mostrar_tela(self.aba_recursos))
 
         self._itens_nav: dict[str, tuple[tk.Frame, tk.Frame, tk.Label]] = {}
         for chave, texto in (("status", "Baixar"), ("recursos", "Recursos"), ("log", "Log técnico")):
@@ -1227,6 +1371,8 @@ class BaixadorApp:
         intro.pack(anchor="w", fill="x")
         self._texto_fluido(intro)
 
+        self._montar_cartao_programa(conteudo)
+
         linha_principal = ttk.Frame(conteudo)
         linha_principal.pack(fill="x", pady=(14, 14))
         self.botao_atualizar_tudo = ttk.Button(
@@ -1383,6 +1529,37 @@ class BaixadorApp:
             state="disabled",
         )
         self.botao_cancelar_recursos.pack(side="right")
+
+    def _montar_cartao_programa(self, conteudo) -> None:
+        card = self._cartao(conteudo, padding=14, pady=(14, 0))
+        topo = ttk.Frame(card, style="Card.TFrame")
+        topo.pack(fill="x")
+        ttk.Label(topo, text="Baixador de Vídeos", style="Section.TLabel").pack(side="left")
+        pilula = tk.Label(topo, font=self.fontes["rotulo"], fg="#FFFFFF", padx=8, pady=2)
+
+        def aplicar_estado(texto: str, p=pilula) -> None:
+            if texto:
+                p.configure(text=estado_curto(texto), bg=cor_do_estado(texto))
+                p.pack(side="left", padx=(10, 0))
+            else:
+                p.pack_forget()
+
+        self._ligar_cor_estado(self.app_estado, aplicar_estado)
+        self.botao_app = ttk.Button(topo, text="Verificar atualização", command=self._acao_botao_programa)
+        self.botao_app.pack(side="right")
+
+        ttk.Label(
+            card, text="O próprio programa. A versão nova vem do GitHub, é conferida e testada antes de entrar.",
+            style="CardMuted.TLabel",
+        ).pack(anchor="w", pady=(2, 10))
+        dados = ttk.Frame(card, style="Card.TFrame")
+        dados.pack(fill="x")
+        self.app_instalada = tk.StringVar(value=APP_VERSION)
+        self._campo(dados, "Instalada", self.app_instalada, 0, peso=2)
+        self._campo(dados, "Mais recente", self.app_latest, 1)
+        notas = ttk.Label(card, textvariable=self.app_notas, style="CardMuted.TLabel")
+        notas.pack(anchor="w", fill="x", pady=(8, 0))
+        self._texto_fluido(notas)
 
     def _cartao_recurso(
         self,
@@ -1605,6 +1782,8 @@ class BaixadorApp:
         for nome in ("ytdlp", "deno", "ffmpeg"):
             getattr(self, f"botao_recurso_{nome}").config(state=estado_recurso)
         self.botao_verificar_updates.config(state=estado_recurso)
+        if hasattr(self, "botao_app"):
+            self.botao_app.config(state=estado_recurso)
         self.botao_atualizar_tudo.config(state=estado_recurso)
         if hasattr(self, "botao_instalar_pot"):
             self.botao_instalar_pot.config(state=estado_recurso)
@@ -2687,6 +2866,252 @@ class BaixadorApp:
         self.recurso_tarefa.set("Tudo já estava atualizado. Nenhum download foi necessário.")
         self._encerrar_tarefa()
         self._after_ui(self._verificar_componentes_pos_tarefa, 100)
+
+    # ------------------------------------------------------------------
+    # Atualização do próprio programa
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _resumo_notas(notas: str, limite: int = 420) -> str:
+        """Notas da release em texto corrido curto (sem marcação Markdown)."""
+        texto = re.sub(r"(?m)^\s*(?:#+|>)\s*", "", notas or "")
+        texto = re.sub(r"[*`]+", "", texto)
+        texto = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", texto)
+        linhas = [l.strip(" -\t") for l in texto.splitlines() if l.strip(" -\t")]
+        texto = " · ".join(linhas)
+        return texto if len(texto) <= limite else texto[: limite - 1].rstrip() + "…"
+
+    def _mostrar_versao_nova(self, versao: str, notas: str) -> None:
+        self._app_versao_disponivel = versao
+        self.app_estado.set("ATUALIZAÇÃO DISPONÍVEL")
+        self.app_latest.set(versao)
+        if notas and not notas.lower().startswith("novidades"):
+            notas = f"Novidades: {notas}"
+        self.app_notas.set(notas)
+        self.botao_app.config(text=f"Atualizar para v{versao}")
+        self.aviso_versao_nova.config(text=f"● Nova versão {versao}")
+        self.aviso_versao_nova.pack(fill="x", padx=22, pady=(0, 18), before=self._itens_nav["status"][0])
+
+    def _esconder_versao_nova(self) -> None:
+        self._app_versao_disponivel = ""
+        self.app_notas.set("")
+        self.botao_app.config(text="Verificar atualização")
+        self.aviso_versao_nova.pack_forget()
+
+    def _acao_botao_programa(self) -> None:
+        if self._app_versao_disponivel:
+            self._atualizar_programa()
+        else:
+            self._verificar_programa(manual=True)
+
+    def _verificar_programa_silencioso(self) -> None:
+        """Ao abrir: consulta o GitHub no máximo uma vez por dia e só avisa, nunca baixa."""
+        if self.fechando:
+            return
+        if time.time() - self._ultima_verificacao_app < APP_VERIFICACAO_INTERVALO:
+            return
+        self._verificar_programa(manual=False)
+
+    def _verificar_programa(self, manual: bool) -> None:
+        if manual:
+            if not self._tentar_iniciar_tarefa("verificação do programa"):
+                return
+            self.app_estado.set("Verificando...")
+            self.recurso_tarefa.set("Consultando a versão mais recente do programa...")
+            self.barra_recursos.config(mode="indeterminate")
+            self.barra_recursos.start(12)
+        threading.Thread(target=self._worker_verificar_programa, args=(manual,), daemon=True).start()
+
+    def _worker_verificar_programa(self, manual: bool) -> None:
+        try:
+            release = github_release_latest(APP_REPO)
+            versao = str(release.get("tag_name") or "").strip().lstrip("vV")
+            notas = self._resumo_notas(str(release.get("body") or ""))
+            asset = asset_atualizacao_app()
+            tem_asset = any(str(a.get("name") or "") == asset for a in release.get("assets") or [])
+            self._after_ui(lambda: self._aplicar_verificacao_programa(manual, versao, notas, tem_asset, None))
+        except Exception as erro:
+            self._after_ui(lambda erro=erro: self._aplicar_verificacao_programa(manual, "", "", False, erro))
+
+    def _aplicar_verificacao_programa(
+        self, manual: bool, versao: str, notas: str, tem_asset: bool, erro: Exception | None
+    ) -> None:
+        if manual:
+            self.barra_recursos.stop()
+            self.barra_recursos.config(mode="determinate", value=0)
+        if erro is not None:
+            self._log_sistema(f"AVISO ao verificar atualização do programa: {erro}\n")
+            if manual:
+                self.app_estado.set("ATUALIZAÇÃO DISPONÍVEL" if self._app_versao_disponivel else "")
+                self.recurso_tarefa.set("Não foi possível consultar o GitHub. Veja o Log técnico.")
+                self._encerrar_tarefa()
+            return
+
+        self._ultima_verificacao_app = time.time()
+        if not manual and self.tarefa_ativa == "instalação do programa":
+            self._salvar_config()  # a atualização em andamento já cuida do cartão
+            return
+        self.app_latest.set(versao or "—")
+        nova = bool(versao) and app_versao_mais_nova(versao)
+        if nova and not tem_asset:
+            self._log_sistema(
+                f"AVISO: a release {versao} não traz o arquivo {asset_atualizacao_app()}; atualização ignorada.\n"
+            )
+            nova = False
+        if nova:
+            self._log_sistema(f"• Nova versão do programa disponível: {versao} (em uso: {APP_VERSION})\n")
+            self._mostrar_versao_nova(versao, notas)
+        else:
+            self._esconder_versao_nova()
+            self.app_estado.set("OK — atualizado")
+        self._salvar_config()
+
+        if not manual:
+            return
+        self._encerrar_tarefa()
+        if not nova:
+            self.recurso_tarefa.set(f"Você já usa a versão mais recente ({APP_VERSION}).")
+            return
+        self.recurso_tarefa.set(f"Versão {versao} disponível.")
+        texto = f"A versão {versao} está disponível. Você usa a {APP_VERSION}."
+        if notas:
+            texto += f"\n\nNovidades: {notas}"
+        texto += "\n\nAtualizar agora? O programa fecha e abre de novo sozinho."
+        if messagebox.askyesno(APP_TITLE, texto):
+            self._atualizar_programa()
+
+    def _atualizar_programa(self) -> None:
+        atual = arquivo_programa_atual()
+        pagina = f"https://github.com/{APP_REPO}/releases/latest"
+        if not EMPACOTADO and (atual.parent / ".git").exists():
+            messagebox.showinfo(
+                APP_TITLE,
+                "Esta cópia do programa está numa pasta do Git.\n\n"
+                "Para não sobrescrever o código local, atualize com \"git pull\".",
+            )
+            return
+        if not pasta_permite_escrita(atual.parent):
+            if messagebox.askyesno(
+                APP_TITLE,
+                f"O programa não tem permissão para gravar na pasta:\n{atual.parent}\n\n"
+                "Deseja abrir a página de download para atualizar manualmente?",
+            ):
+                abrir_no_sistema(pagina)
+            return
+        if not self._tentar_iniciar_tarefa("instalação do programa"):
+            return
+        self.abas.select(self.aba_recursos)
+        self.app_estado.set("INSTALANDO / ATUALIZANDO...")
+        self.recurso_tarefa.set("Preparando a atualização do programa...")
+        self._recurso_progresso(0)
+        threading.Thread(target=self._worker_atualizar_programa, args=(atual,), daemon=True).start()
+
+    def _worker_atualizar_programa(self, atual: Path) -> None:
+        temporario = ""
+        novo = caminho_programa_novo(atual)
+        try:
+            asset = asset_atualizacao_app()
+            versao, url, sha = github_asset_latest(APP_REPO, asset)
+            if not app_versao_mais_nova(versao):
+                raise SemVersaoNova(f"A versão publicada ({versao}) não é mais nova que a instalada ({APP_VERSION}).")
+            self._log_sistema(f"• Atualizando o programa: {APP_VERSION} → {versao} ({asset})\n")
+
+            temporario = self._baixar_arquivo(url, f"Baixador {versao}")
+            self._validar_hash(temporario, sha, asset)
+
+            # Copia para a pasta do programa (mesmo disco) para a troca ser só um renomear.
+            self._ui_set(self.recurso_tarefa, "Preparando o arquivo novo...")
+            shutil.copyfile(temporario, novo)
+            self._validar_hash(str(novo), sha, asset)
+
+            self._ui_set(self.recurso_tarefa, f"Testando a versão {versao} antes de instalar...")
+            self._verificar_cancelamento_recursos()
+            processo = subprocess.Popen(
+                comando_programa(novo, "--self-test", isolado=True),
+                cwd=str(atual.parent), env=ambiente_programa_filho(),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace", **kwargs_sem_janela(),
+            )
+            self.processo_recurso = processo
+            try:
+                saida, _ = processo.communicate(timeout=180)
+            except subprocess.TimeoutExpired:
+                self._cancelar_processo_recurso(silencioso=True)
+                processo.communicate()
+                raise RuntimeError(f"O autoteste da versão {versao} não terminou em 3 minutos. Nada foi alterado.")
+            finally:
+                self.processo_recurso = None
+            self._verificar_cancelamento_recursos()
+            if processo.returncode != 0:
+                saida = (saida or "").strip()
+                if saida:
+                    self._log_sistema(f"Saída do autoteste da versão {versao}:\n{saida[-3000:]}\n")
+                raise RuntimeError(
+                    f"A versão {versao} falhou no autoteste (código {processo.returncode}). Nada foi alterado."
+                )
+            self._log_sistema(f"✓ Autoteste da versão {versao} aprovado.\n")
+
+            with self._lock_troca_programa:
+                if self.fechando:
+                    raise RuntimeError("Manutenção cancelada pelo usuário.")
+                self._verificar_cancelamento_recursos()
+                antigo = trocar_arquivo_programa(novo, atual)
+            self._log_sistema(
+                f"✓ Programa atualizado para {versao}. A versão anterior ({antigo.name}) é apagada no próximo início.\n"
+            )
+            self._after_ui(lambda: self._concluir_atualizacao_programa(atual, versao))
+        except Exception as erro:
+            self._remover_se_existe(novo)
+            self._after_ui(lambda erro=erro: self._falha_atualizacao_programa(erro))
+        finally:
+            self._remover_se_existe(temporario)
+
+    def _falha_atualizacao_programa(self, erro: Exception) -> None:
+        self._recurso_progresso(0)
+        if isinstance(erro, SemVersaoNova):
+            # O aviso guardado apontava para uma versão que não é mais a publicada.
+            self._log_sistema(f"• {erro}\n")
+            self._ultima_verificacao_app = time.time()
+            self._esconder_versao_nova()
+            self.app_estado.set("OK — atualizado")
+            self._salvar_config()
+            self.recurso_tarefa.set(f"Você já usa a versão mais recente ({APP_VERSION}).")
+            self._encerrar_tarefa()
+            return
+        cancelado = self.cancelar_recursos_solicitado.is_set() or "cancelada pelo usuário" in str(erro).lower()
+        self.app_estado.set("ATUALIZAÇÃO DISPONÍVEL" if self._app_versao_disponivel else "")
+        if cancelado:
+            self._log_sistema("• Atualização do programa cancelada. Nada foi alterado.\n")
+            self.recurso_tarefa.set("Atualização do programa cancelada. Nada foi alterado.")
+            self._encerrar_tarefa()
+            return
+        if not self._app_versao_disponivel:
+            self.app_estado.set("ERRO — atualização falhou")
+        self.recurso_tarefa.set("A atualização do programa não foi concluída. A versão atual continua instalada.")
+        self._mostrar_erro_tarefa("Falha ao atualizar o programa", erro)
+
+    def _concluir_atualizacao_programa(self, atual: Path, versao: str) -> None:
+        self._recurso_progresso(100)
+        self.app_estado.set("OK — atualizado")
+        self.recurso_tarefa.set(f"Programa atualizado para a versão {versao}.")
+        self._esconder_versao_nova()
+        self._salvar_config()
+        self._encerrar_tarefa()
+        messagebox.showinfo(APP_TITLE, f"Programa atualizado para a versão {versao}.\n\nEle vai abrir de novo agora.")
+        try:
+            subprocess.Popen(
+                comando_programa(atual), cwd=str(atual.parent), env=ambiente_programa_filho(),
+                close_fds=True, **flags_processo_desanexado(),
+            )
+        except Exception as erro:
+            self._log_sistema(f"AVISO: não foi possível reabrir o programa: {erro}\n")
+            messagebox.showwarning(
+                APP_TITLE, "A atualização foi instalada, mas o programa não abriu sozinho. Abra-o de novo.",
+            )
+        self.fechando = True
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
     def _mostrar_erro_tarefa(self, titulo: str, erro: Exception) -> None:
         self._log_sistema(f"✘ {titulo}: {erro}\n")
@@ -3930,6 +4355,62 @@ def self_test() -> int:
         and BaixadorApp._idiomas_sem_traducao(LEGENDAS["Português + Inglês"]) == ["pt-BR", "pt", "en", "en-US"]
         and BaixadorApp._idiomas_sem_traducao(LEGENDAS["Inglês"]) == ["en", "en-US"],
     ))
+
+    # v5.0 — atualização do programa
+    testes.append((
+        "versão do programa mais nova",
+        app_versao_mais_nova("4.10", "4.9") and app_versao_mais_nova("5.0", "4.9")
+        and not app_versao_mais_nova("4.9", "4.9") and not app_versao_mais_nova("4.8", "4.9")
+        and not app_versao_mais_nova("", "4.9") and not app_versao_mais_nova("abc", "4.9"),
+    ))
+    testes.append(("asset do programa", asset_atualizacao_app() in (APP_ASSET_EXE, APP_ASSET_PY)))
+    testes.append((
+        "nomes .novo/.old",
+        caminho_programa_novo(Path("C:/x/BaixadorDeVideos.exe")).name == "BaixadorDeVideos.novo.exe"
+        and caminho_programa_antigo(Path("C:/x/BaixadorDeVideos.exe")).name == "BaixadorDeVideos.exe.old",
+    ))
+    testes.append((
+        "comando do programa",
+        comando_programa(Path("C:/x/a.exe"), "--self-test") == [str(Path("C:/x/a.exe")), "--self-test"]
+        and comando_programa(Path("C:/x/a.py"), isolado=True)[1] == "-I",
+    ))
+    env_filho = ambiente_programa_filho()
+    testes.append((
+        "ambiente do .exe novo",
+        env_filho.get("PYINSTALLER_RESET_ENVIRONMENT") == "1"
+        and not any(k.upper().startswith("_PYI_") for k in env_filho),
+    ))
+    testes.append((
+        "resumo das notas",
+        BaixadorApp._resumo_notas("## Novidades\n- **Botão** de [atualizar](https://x)\n") == "Novidades · Botão de atualizar"
+        and BaixadorApp._resumo_notas("> yt_dlp `2026.10`") == "yt_dlp 2026.10"
+        and len(BaixadorApp._resumo_notas("a" * 1000)) <= 420,
+    ))
+    try:
+        with tempfile.TemporaryDirectory() as pasta_teste:
+            atual_t = Path(pasta_teste) / "Programa.exe"
+            novo_t = caminho_programa_novo(atual_t)
+            atual_t.write_text("velho", encoding="utf-8")
+            novo_t.write_text("novo", encoding="utf-8")
+            antigo_t = trocar_arquivo_programa(novo_t, atual_t)
+            troca_ok = (
+                atual_t.read_text(encoding="utf-8") == "novo"
+                and antigo_t.read_text(encoding="utf-8") == "velho"
+                and not novo_t.exists()
+            )
+            # Falha na segunda etapa: o original precisa voltar para o lugar.
+            try:
+                trocar_arquivo_programa(Path(pasta_teste) / "inexistente.exe", atual_t)
+                troca_ok = False
+            except OSError:
+                troca_ok = troca_ok and atual_t.read_text(encoding="utf-8") == "novo"
+            limpar_restos_atualizacao(atual_t, tentativas=1)
+            troca_ok = troca_ok and not any(p.name.endswith(".old") for p in Path(pasta_teste).iterdir())
+            troca_ok = troca_ok and pasta_permite_escrita(Path(pasta_teste))
+    except Exception:
+        troca_ok = False
+    testes.append(("troca do arquivo do programa", troca_ok))
+
     falhas = [nome for nome, ok in testes if not ok]
     for nome, ok in testes:
         print(f"{'OK' if ok else 'FALHA'} - {nome}")

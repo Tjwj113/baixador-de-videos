@@ -19,6 +19,7 @@ Interface gráfica para Windows feita sobre o [yt-dlp](https://github.com/yt-dlp
 - **Recuperação automática do HTTP 403**: tenta uma versão Nightly temporária do yt-dlp e outros clientes do YouTube (TV, android_vr, web_embedded e HLS), sem trocar a sua versão estável.
 - **PO Token opcional** através do plugin [bgutil](https://github.com/Brainicism/bgutil-ytdlp-pot-provider), usando o Deno que já está instalado. Não precisa de Docker.
 - **Cookies do navegador opcionais** para vídeos que pedem login. Se o navegador bloquear a leitura, o programa tenta de novo sem cookies.
+- **Atualização do próprio programa** em Recursos: baixa a versão nova da release, confere o SHA-256, roda o autoteste e reabre já atualizado. Ao abrir, o programa avisa no máximo uma vez por dia quando há versão nova, mas nunca atualiza sozinho.
 - **Diagnóstico em português** para os erros mais comuns, log técnico persistente e relatório de diagnóstico, que não inclui cookies nem senhas.
 
 ![Tela de recursos](docs/screenshots/recursos.png)
