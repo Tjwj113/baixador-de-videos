@@ -18,6 +18,13 @@ if ($LASTEXITCODE -ne 0) { throw "Autoteste falhou; o .exe não foi gerado." }
     baixador_youtube.py
 
 $hash = (Get-FileHash dist\BaixadorDeVideos.exe -Algorithm SHA256).Hash.ToLower()
-"$hash  BaixadorDeVideos.exe" | Out-File -Encoding ascii dist\BaixadorDeVideos.exe.sha256
+# Formato do sha256sum: fim de linha LF e sem BOM, para "sha256sum -c" funcionar
+# no Linux/Git Bash. (Out-File gravaria CRLF.) Caminho absoluto: o .NET não
+# segue o Set-Location do PowerShell.
+[IO.File]::WriteAllText(
+    (Join-Path $PSScriptRoot "dist\BaixadorDeVideos.exe.sha256"),
+    "$hash  BaixadorDeVideos.exe`n",
+    [Text.Encoding]::ASCII
+)
 Write-Host "Pronto: dist\BaixadorDeVideos.exe"
 Write-Host "SHA-256: $hash"

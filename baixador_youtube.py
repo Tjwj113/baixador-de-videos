@@ -481,6 +481,27 @@ def github_tag_commit(repo: str, tag: str) -> str:
 class SemVersaoNova(RuntimeError):
     """A release publicada não é mais nova que a versão em uso."""
 
+    def __init__(self, mensagem: str, versao_publicada: str = "") -> None:
+        super().__init__(mensagem)
+        self.versao_publicada = versao_publicada
+
+
+# O autoteste da versão nova recebe a versão que a release diz ter. Se o arquivo
+# se identificar com outra (tag e APP_VERSION diferentes), ele sai com este
+# código e a atualização é recusada, em vez de entrar num ciclo de "versão nova".
+CODIGO_VERSAO_DIFERENTE = 3
+ARG_VERSAO_ESPERADA = "--versao-esperada"
+
+
+def valor_argumento(argv: list[str], nome: str) -> str | None:
+    """'--nome valor' ou '--nome=valor'; None se o argumento não vier."""
+    for indice, item in enumerate(argv):
+        if item == nome and indice + 1 < len(argv):
+            return argv[indice + 1]
+        if item.startswith(nome + "="):
+            return item.split("=", 1)[1]
+    return None
+
 
 def arquivo_programa_atual() -> Path:
     """O .exe em uso (versão empacotada) ou o próprio .py."""
@@ -570,7 +591,14 @@ def limpar_restos_atualizacao(atual: Path, tentativas: int = 10, espera: float =
         antigos = [p for p in atual.parent.iterdir() if p.name.startswith(atual.name) and p.name.endswith(".old")]
     except OSError:
         antigos = []
-    alvos = [caminho_programa_novo(atual), *antigos]
+    alvos = list(antigos)
+    novo = caminho_programa_novo(atual)
+    try:
+        # Recente = outra janela do programa pode estar no meio de uma atualização.
+        if novo.exists() and time.time() - novo.stat().st_mtime > 15 * 60:
+            alvos.append(novo)
+    except OSError:
+        pass
     for alvo in alvos:
         for tentativa in range(tentativas):
             try:
@@ -2907,7 +2935,8 @@ class BaixadorApp:
         """Ao abrir: consulta o GitHub no máximo uma vez por dia e só avisa, nunca baixa."""
         if self.fechando:
             return
-        if time.time() - self._ultima_verificacao_app < APP_VERIFICACAO_INTERVALO:
+        decorrido = time.time() - self._ultima_verificacao_app
+        if 0 <= decorrido < APP_VERIFICACAO_INTERVALO:
             return
         self._verificar_programa(manual=False)
 
@@ -3012,7 +3041,9 @@ class BaixadorApp:
             asset = asset_atualizacao_app()
             versao, url, sha = github_asset_latest(APP_REPO, asset)
             if not app_versao_mais_nova(versao):
-                raise SemVersaoNova(f"A versão publicada ({versao}) não é mais nova que a instalada ({APP_VERSION}).")
+                raise SemVersaoNova(
+                    f"A versão publicada ({versao}) não é mais nova que a instalada ({APP_VERSION}).", versao,
+                )
             self._log_sistema(f"• Atualizando o programa: {APP_VERSION} → {versao} ({asset})\n")
 
             temporario = self._baixar_arquivo(url, f"Baixador {versao}")
@@ -3026,7 +3057,7 @@ class BaixadorApp:
             self._ui_set(self.recurso_tarefa, f"Testando a versão {versao} antes de instalar...")
             self._verificar_cancelamento_recursos()
             processo = subprocess.Popen(
-                comando_programa(novo, "--self-test", isolado=True),
+                comando_programa(novo, "--self-test", ARG_VERSAO_ESPERADA, versao, isolado=True),
                 cwd=str(atual.parent), env=ambiente_programa_filho(),
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 text=True, encoding="utf-8", errors="replace", **kwargs_sem_janela(),
@@ -3041,6 +3072,11 @@ class BaixadorApp:
             finally:
                 self.processo_recurso = None
             self._verificar_cancelamento_recursos()
+            if processo.returncode == CODIGO_VERSAO_DIFERENTE:
+                raise RuntimeError(
+                    f"O arquivo da release {versao} se identifica com outra versão do programa. "
+                    "A release parece ter sido publicada com a versão errada. Nada foi alterado."
+                )
             if processo.returncode != 0:
                 saida = (saida or "").strip()
                 if saida:
@@ -3073,6 +3109,7 @@ class BaixadorApp:
             self._ultima_verificacao_app = time.time()
             self._esconder_versao_nova()
             self.app_estado.set("OK — atualizado")
+            self.app_latest.set(erro.versao_publicada or "—")
             self._salvar_config()
             self.recurso_tarefa.set(f"Você já usa a versão mais recente ({APP_VERSION}).")
             self._encerrar_tarefa()
@@ -4410,6 +4447,28 @@ def self_test() -> int:
     except Exception:
         troca_ok = False
     testes.append(("troca do arquivo do programa", troca_ok))
+    testes.append((
+        "argumento versão esperada",
+        valor_argumento(["x", "--self-test", "--versao-esperada", "5.1"], ARG_VERSAO_ESPERADA) == "5.1"
+        and valor_argumento(["x", "--versao-esperada=5.2"], ARG_VERSAO_ESPERADA) == "5.2"
+        and valor_argumento(["x", "--self-test"], ARG_VERSAO_ESPERADA) is None
+        and valor_argumento(["x", "--versao-esperada"], ARG_VERSAO_ESPERADA) is None,
+    ))
+    testes.append(("erro sem versão nova", SemVersaoNova("x", "5.0").versao_publicada == "5.0"))
+    try:
+        with tempfile.TemporaryDirectory() as pasta_teste:
+            atual_t = Path(pasta_teste) / "Programa.exe"
+            novo_t = caminho_programa_novo(atual_t)
+            novo_t.write_text("em teste", encoding="utf-8")
+            limpar_restos_atualizacao(atual_t, tentativas=1)
+            recente_ok = novo_t.exists()  # recente: outra janela pode estar usando
+            antigo_tempo = time.time() - 3600
+            os.utime(novo_t, (antigo_tempo, antigo_tempo))
+            limpar_restos_atualizacao(atual_t, tentativas=1)
+            recente_ok = recente_ok and not novo_t.exists()  # abandonado: apagado
+    except Exception:
+        recente_ok = False
+    testes.append(("limpeza respeita atualização em andamento", recente_ok))
 
     falhas = [nome for nome, ok in testes if not ok]
     for nome, ok in testes:
@@ -4423,6 +4482,10 @@ def self_test() -> int:
 
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
+        esperada = valor_argumento(sys.argv, ARG_VERSAO_ESPERADA)
+        if esperada is not None and comparar_versoes(APP_VERSION, esperada) != 0:
+            print(f"FALHA - versão do arquivo é {APP_VERSION}, mas a release diz {esperada}")
+            raise SystemExit(CODIGO_VERSAO_DIFERENTE)
         raise SystemExit(self_test())
     if os.name == "nt":
         # Texto nítido em telas com escala de 125%/150% (sem isso o Windows
